@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 import threading
 from flask import Flask, request, jsonify
@@ -9,32 +10,30 @@ app = Flask(__name__)
 
 DATABASE_URL = os.environ.get(
     "FIREBASE_DB_URL",
-    "https://my-otp-bot-1-default-rtdb.firebaseio.com"
+    "https://my-otp-bot-1-default-rtdb.firebaseio.com",
 ).rstrip("/")
 
-# অপশন ১: Firebase Console -> Project settings -> Service accounts -> Database secrets (অথবা Legacy token)
 FIREBASE_DB_SECRET = os.environ.get("FIREBASE_DB_SECRET", "").strip()
-
-# অপশন ২: Service Account JSON (পুরো JSON এক লাইনে অথবা base64 না দিয়ে সরাসরি string হিসেবে)
 FIREBASE_SERVICE_ACCOUNT_JSON = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
-
-# অপশন ৩: ওয়েবহুক সুরক্ষার জন্য (ঐচ্ছিক)
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
 write_lock = threading.Lock()
 _cached_token = {"token": None, "exp": 0}
 
 
+def log(msg: str):
+    print(f"[OTP-WEBHOOK] {msg}", flush=True)
+
+
 def get_service_account_access_token():
-    """Service Account JSON থাকলে OAuth2 access token নেয় (google-auth ছাড়াই কাজ করার মতো রাখতে চাইলে pyjwt/cryptography লাগবে; তাই সহজতর জন্য নিচে REST fallback রাখা হয়েছে)।"""
     if not FIREBASE_SERVICE_ACCOUNT_JSON:
         return None
     try:
         info = json.loads(FIREBASE_SERVICE_ACCOUNT_JSON)
-    except Exception:
+    except Exception as e:
+        log(f"Service account JSON parse error: {e}")
         return None
 
-    # JWT তৈরি করতে cryptography লাগতে পারে; না থাকলে None ফেরত দেবে
     try:
         import base64
         from cryptography.hazmat.primitives import hashes, serialization
@@ -70,14 +69,15 @@ def get_service_account_access_token():
                 "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
                 "assertion": jwt_token,
             },
-            timeout=15,
+            timeout=8,
         )
         resp.raise_for_status()
         data = resp.json()
         _cached_token["token"] = data["access_token"]
         _cached_token["exp"] = now + int(data.get("expires_in", 3600))
         return _cached_token["token"]
-    except Exception:
+    except Exception as e:
+        log(f"OAuth token error: {e}")
         return None
 
 
@@ -85,8 +85,8 @@ def firebase_request(method: str, path: str, payload=None):
     clean_path = path.strip("/")
     url = f"{DATABASE_URL}/{clean_path}.json"
     params = {}
-
     headers = {"Content-Type": "application/json"}
+
     token = get_service_account_access_token()
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -99,7 +99,7 @@ def firebase_request(method: str, path: str, payload=None):
         params=params,
         headers=headers,
         json=payload,
-        timeout=15,
+        timeout=8,
     )
     resp.raise_for_status()
     return resp.json() if resp.text else None
@@ -113,7 +113,100 @@ def extract_incoming_data(req):
         return dict(req.form)
     if req.args:
         return dict(req.args)
-    return {}
+    raw_text = req.get_data(as_text=True) or ""
+    return {"raw_text": raw_text} if raw_text.strip() else {}
+
+
+def extract_otp_code(text: str) -> str:
+    if not text:
+        return ""
+    match = re.search(r"\b\d{4,8}\b", text)
+    return match.group(0) if match else text.strip()
+
+
+def process_and_store_webhook(provider: str, raw: dict, event_id: str):
+    now_ts = int(time.time())
+
+    user_id = str(
+        raw.get("user_id")
+        or raw.get("telegram_id")
+        or raw.get("chat_id")
+        or raw.get("uid")
+        or ""
+    ).strip()
+
+    raw_otp = str(
+        raw.get("otp")
+        or raw.get("code")
+        or raw.get("message")
+        or raw.get("text")
+        or raw.get("raw_text")
+        or ""
+    ).strip()
+    otp = extract_otp_code(raw_otp)
+
+    amount_delta = raw.get("amount", raw.get("delta", raw.get("credit", 0)))
+    new_balance_explicit = raw.get("balance")
+    try:
+        amount_delta = float(amount_delta or 0)
+    except (TypeError, ValueError):
+        amount_delta = 0.0
+
+    try:
+        # সব ইনকামিং ইভেন্ট আগে আলাদা লগে রাখি যাতে কিছু মিস না হয়
+        firebase_request("PUT", f"incoming_events/{event_id}", {
+            "provider": provider,
+            "user_id": user_id or None,
+            "otp": otp,
+            "raw": raw,
+            "received_at": now_ts,
+        })
+
+        with write_lock:
+            queue_item = {
+                "event_id": event_id,
+                "user_id": user_id or None,
+                "provider": provider,
+                "otp": otp,
+                "amount_delta": amount_delta,
+                "raw": raw,
+                "status": "pending",
+                "created_at": now_ts,
+            }
+            pushed = firebase_request("POST", "otp_queue", queue_item)
+            queue_id = pushed.get("name") if isinstance(pushed, dict) else None
+
+            if user_id:
+                current_bal = 0.0
+                try:
+                    existing_bal = firebase_request("GET", f"users/{user_id}/balance")
+                    if isinstance(existing_bal, (int, float)):
+                        current_bal = float(existing_bal)
+                except Exception:
+                    current_bal = 0.0
+
+                if new_balance_explicit is not None and str(new_balance_explicit) != "":
+                    try:
+                        updated_balance = float(new_balance_explicit)
+                    except (TypeError, ValueError):
+                        updated_balance = current_bal + amount_delta
+                else:
+                    updated_balance = current_bal + amount_delta
+
+                firebase_request("PUT", f"users/{user_id}/balance", updated_balance)
+                firebase_request("PUT", f"users/{user_id}/updated_at", now_ts)
+                firebase_request("POST", f"users/{user_id}/otp_history", {
+                    "event_id": event_id,
+                    "queue_id": queue_id,
+                    "provider": provider,
+                    "otp": otp,
+                    "balance_after": updated_balance,
+                    "created_at": now_ts,
+                })
+
+        log(f"Stored event={event_id} provider={provider} user_id={user_id or 'NONE'} otp={otp}")
+    except Exception as e:
+        log(f"Firebase write failed for event={event_id}: {e}")
 
 
 @app.route("/", methods=["GET"])
@@ -141,86 +234,19 @@ def webhook(provider="default"):
             return jsonify({"ok": False, "error": "unauthorized"}), 401
 
     raw = extract_incoming_data(request)
+    event_id = f"{int(time.time() * 1000)}_{os.urandom(3).hex()}"
 
-    user_id = str(
-        raw.get("user_id")
-        or raw.get("telegram_id")
-        or raw.get("chat_id")
-        or raw.get("uid")
-        or ""
-    ).strip()
+    threading.Thread(
+        target=process_and_store_webhook,
+        args=(provider, raw, event_id),
+        daemon=True,
+    ).start()
 
-    otp = str(
-        raw.get("otp")
-        or raw.get("code")
-        or raw.get("message")
-        or ""
-    ).strip()
-
-    # ব্যালেন্স পরিবর্তন বা নতুন ব্যালেন্স (যেটা আসে)
-    amount_delta = raw.get("amount", raw.get("delta", raw.get("credit", 0)))
-    new_balance_explicit = raw.get("balance")
-
-    try:
-        amount_delta = float(amount_delta or 0)
-    except (TypeError, ValueError):
-        amount_delta = 0.0
-
-    if not user_id:
-        return jsonify({"ok": False, "error": "user_id missing"}), 400
-
-    now_ts = int(time.time())
-
-    with write_lock:
-        # ১. বর্তমান ব্যালেন্স আনা
-        current_bal = 0.0
-        try:
-            existing_bal = firebase_request("GET", f"users/{user_id}/balance")
-            if isinstance(existing_bal, (int, float)):
-                current_bal = float(existing_bal)
-        except Exception:
-            current_bal = 0.0
-
-        if new_balance_explicit is not None and str(new_balance_explicit) != "":
-            try:
-                updated_balance = float(new_balance_explicit)
-            except (TypeError, ValueError):
-                updated_balance = current_bal + amount_delta
-        else:
-            updated_balance = current_bal + amount_delta
-
-        # ২. ব্যালেন্স আপডেট
-        firebase_request("PUT", f"users/{user_id}/balance", updated_balance)
-        firebase_request("PUT", f"users/{user_id}/updated_at", now_ts)
-
-        # ৩. মেইন বটের জন্য OTP Queue-এ পুশ (বট এখান থেকে পড়ে পাঠাবে)
-        queue_item = {
-            "user_id": user_id,
-            "provider": provider,
-            "otp": otp,
-            "amount_delta": amount_delta,
-            "balance_after": updated_balance,
-            "raw": raw,
-            "status": "pending",
-            "created_at": now_ts,
-        }
-        pushed = firebase_request("POST", "otp_queue", queue_item)
-        queue_id = pushed.get("name") if isinstance(pushed, dict) else None
-
-        # ৪. হিস্টোরি লগ
-        firebase_request("POST", f"users/{user_id}/otp_history", {
-            "queue_id": queue_id,
-            "provider": provider,
-            "otp": otp,
-            "balance_after": updated_balance,
-            "created_at": now_ts,
-        })
-
+    # সাথে সাথে 200 OK যাতে ফার্মেক্স টাইমআউট না করে
     return jsonify({
         "ok": True,
-        "queue_id": queue_id,
-        "user_id": user_id,
-        "balance": updated_balance,
+        "queued": True,
+        "event_id": event_id,
     }), 200
 
 
