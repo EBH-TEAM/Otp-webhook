@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -5,6 +6,8 @@ import time
 import threading
 from flask import Flask, request, jsonify
 import requests
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
 
 app = Flask(__name__)
 
@@ -22,7 +25,7 @@ _cached_token = {"token": None, "exp": 0}
 
 
 def log(msg: str):
-    print(f"[OTP-WEBHOOK] {msg}", flush=True)
+    print(f"[OTP-WEBHOOK-VERCEL] {msg}", flush=True)
 
 
 def get_service_account_access_token():
@@ -35,10 +38,6 @@ def get_service_account_access_token():
         return None
 
     try:
-        import base64
-        from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import padding
-
         now = int(time.time())
         if _cached_token["token"] and now < _cached_token["exp"] - 60:
             return _cached_token["token"]
@@ -69,7 +68,7 @@ def get_service_account_access_token():
                 "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
                 "assertion": jwt_token,
             },
-            timeout=8,
+            timeout=5,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -99,7 +98,7 @@ def firebase_request(method: str, path: str, payload=None):
         params=params,
         headers=headers,
         json=payload,
-        timeout=8,
+        timeout=5,
     )
     resp.raise_for_status()
     return resp.json() if resp.text else None
@@ -152,68 +151,65 @@ def process_and_store_webhook(provider: str, raw: dict, event_id: str):
     except (TypeError, ValueError):
         amount_delta = 0.0
 
-    try:
-        # সব ইনকামিং ইভেন্ট আগে আলাদা লগে রাখি যাতে কিছু মিস না হয়
-        firebase_request("PUT", f"incoming_events/{event_id}", {
-            "provider": provider,
-            "user_id": user_id or None,
-            "otp": otp,
-            "raw": raw,
-            "received_at": now_ts,
-        })
+    firebase_request("PUT", f"incoming_events/{event_id}", {
+        "provider": provider,
+        "user_id": user_id or None,
+        "otp": otp,
+        "raw": raw,
+        "received_at": now_ts,
+    })
 
-        with write_lock:
-            queue_item = {
+    with write_lock:
+        queue_item = {
+            "event_id": event_id,
+            "user_id": user_id or None,
+            "provider": provider,
+            "otp": otp,
+            "amount_delta": amount_delta,
+            "raw": raw,
+            "status": "pending",
+            "created_at": now_ts,
+        }
+        pushed = firebase_request("POST", "otp_queue", queue_item)
+        queue_id = pushed.get("name") if isinstance(pushed, dict) else None
+
+        if user_id:
+            current_bal = 0.0
+            try:
+                existing_bal = firebase_request("GET", f"users/{user_id}/balance")
+                if isinstance(existing_bal, (int, float)):
+                    current_bal = float(existing_bal)
+            except Exception:
+                current_bal = 0.0
+
+            if new_balance_explicit is not None and str(new_balance_explicit) != "":
+                try:
+                    updated_balance = float(new_balance_explicit)
+                except (TypeError, ValueError):
+                    updated_balance = current_bal + amount_delta
+            else:
+                updated_balance = current_bal + amount_delta
+
+            firebase_request("PUT", f"users/{user_id}/balance", updated_balance)
+            firebase_request("PUT", f"users/{user_id}/updated_at", now_ts)
+            firebase_request("POST", f"users/{user_id}/otp_history", {
                 "event_id": event_id,
-                "user_id": user_id or None,
+                "queue_id": queue_id,
                 "provider": provider,
                 "otp": otp,
-                "amount_delta": amount_delta,
-                "raw": raw,
-                "status": "pending",
+                "balance_after": updated_balance,
                 "created_at": now_ts,
-            }
-            pushed = firebase_request("POST", "otp_queue", queue_item)
-            queue_id = pushed.get("name") if isinstance(pushed, dict) else None
+            })
 
-            if user_id:
-                current_bal = 0.0
-                try:
-                    existing_bal = firebase_request("GET", f"users/{user_id}/balance")
-                    if isinstance(existing_bal, (int, float)):
-                        current_bal = float(existing_bal)
-                except Exception:
-                    current_bal = 0.0
-
-                if new_balance_explicit is not None and str(new_balance_explicit) != "":
-                    try:
-                        updated_balance = float(new_balance_explicit)
-                    except (TypeError, ValueError):
-                        updated_balance = current_bal + amount_delta
-                else:
-                    updated_balance = current_bal + amount_delta
-
-                firebase_request("PUT", f"users/{user_id}/balance", updated_balance)
-                firebase_request("PUT", f"users/{user_id}/updated_at", now_ts)
-                firebase_request("POST", f"users/{user_id}/otp_history", {
-                    "event_id": event_id,
-                    "queue_id": queue_id,
-                    "provider": provider,
-                    "otp": otp,
-                    "balance_after": updated_balance,
-                    "created_at": now_ts,
-                })
-
-        log(f"Stored event={event_id} provider={provider} user_id={user_id or 'NONE'} otp={otp}")
-    except Exception as e:
-        log(f"Firebase write failed for event={event_id}: {e}")
+    log(f"Stored event={event_id} provider={provider} user_id={user_id or 'NONE'} otp={otp}")
 
 
 @app.route("/", methods=["GET"])
+@app.route("/api", methods=["GET"])
 def health():
     return jsonify({
         "status": "ok",
-        "service": "otp-webhook-render",
+        "service": "otp-webhook-vercel",
         "database_url": DATABASE_URL,
         "auth_mode": (
             "service_account" if FIREBASE_SERVICE_ACCOUNT_JSON
@@ -224,6 +220,8 @@ def health():
 
 @app.route("/webhook", methods=["POST", "GET"])
 @app.route("/webhook/<provider>", methods=["POST", "GET"])
+@app.route("/api/webhook", methods=["POST", "GET"])
+@app.route("/api/webhook/<provider>", methods=["POST", "GET"])
 def webhook(provider="default"):
     if WEBHOOK_SECRET:
         provided = (
@@ -236,20 +234,17 @@ def webhook(provider="default"):
     raw = extract_incoming_data(request)
     event_id = f"{int(time.time() * 1000)}_{os.urandom(3).hex()}"
 
-    threading.Thread(
-        target=process_and_store_webhook,
-        args=(provider, raw, event_id),
-        daemon=True,
-    ).start()
-
-    # সাথে সাথে 200 OK যাতে ফার্মেক্স টাইমআউট না করে
-    return jsonify({
-        "ok": True,
-        "queued": True,
-        "event_id": event_id,
-    }), 200
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    try:
+        process_and_store_webhook(provider, raw, event_id)
+        return jsonify({
+            "ok": True,
+            "queued": True,
+            "event_id": event_id,
+        }), 200
+    except Exception as e:
+        log(f"Firebase write failed for event={event_id}: {e}")
+        return jsonify({
+            "ok": False,
+            "error": "firebase_write_failed",
+            "event_id": event_id,
+        }), 500
